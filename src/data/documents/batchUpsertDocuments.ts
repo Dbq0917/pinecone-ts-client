@@ -2,12 +2,36 @@ import type {
   DocumentOperationsApi,
   DocumentRecord,
 } from '../../pinecone-generated-ts-fetch/db_data';
-import { PineconeArgumentError } from '../../errors';
 import {
   PineconeBatchUpsertError,
   PineconeBatchUpsertUnsentError,
 } from '../../errors/batch';
+import { PineconeCheckpointError } from '../../errors/checkpoint';
+import { PineconeArgumentError } from '../../errors/validation';
 import { upsertDocuments } from './upsertDocuments';
+import {
+  isPayloadTooLarge,
+  LooseBulkWriteCheckpoint,
+  MAX_SPLIT_DEPTH,
+  normalizeCheckpoint,
+  PlannedRange,
+  RangeFailure,
+  RangeOutcome,
+  resolveDurableOptions,
+} from './batchUpsertDurable';
+import {
+  acquireLease,
+  addInterval,
+  BulkWriteCheckpoint,
+  CheckpointStore,
+  fingerprintDocuments,
+  Interval,
+  intervalLength,
+  LeaseHandle,
+  LeaseOptions,
+  unconfirmedRanges,
+  writeIfUnchanged,
+} from '../../utils/checkpoint';
 
 /** Documents sent per request when `batchSize` is omitted. */
 export const DEFAULT_BATCH_UPSERT_BATCH_SIZE = 50;
@@ -48,6 +72,10 @@ export type BatchUpsertErrorMode = 'collect' | 'throw';
 export interface BatchUpsertDocumentsError {
   /** Zero-based position of this batch in the chunked sequence. */
   batchIndex: number;
+  /** Half-open document interval `[start, end)` this failure covers, when known. */
+  range?: Interval;
+  /** How many payload-too-large splits preceded this attempt. */
+  splitDepth?: number;
   /** The documents this batch carried, ready to be passed back in for a retry. */
   documents: Array<DocumentRecord>;
   /** Whether sending was attempted. See {@link BatchUpsertDisposition}. */
@@ -88,6 +116,16 @@ export interface BatchUpsertDocumentsResponse {
   failedItems: Array<DocumentRecord>;
   /** Whether `totalTimeout` elapsed with batches still unsent. */
   timedOut: boolean;
+  /** The durable job key used for this run, when durable resume is enabled. */
+  jobKey?: string;
+  /** Whether this run started from a persisted checkpoint. */
+  resumed?: boolean;
+  /** How many documents were already confirmed and therefore not sent again. */
+  skippedCount?: number;
+  /** Confirmed document intervals after this run. */
+  confirmedRanges?: Array<Interval>;
+  /** How many requests were split because the server rejected their payload size. */
+  splitCount?: number;
 }
 
 /**
@@ -115,6 +153,38 @@ export interface BatchUpsertDocumentsOptions {
   totalTimeout?: number;
   /** What to do when a batch fails. Defaults to `collect`. */
   onError?: BatchUpsertErrorMode;
+  /**
+   * Stable identifier for a durable bulk write. Supplying a job key makes the
+   * call resumable: confirmed document intervals are recorded in `store`, and a
+   * later call with the same key and the same `documents` array sends only the
+   * unconfirmed intervals.
+   */
+  jobKey?: string;
+  /**
+   * Durable checkpoint store for `jobKey`. Defaults to a process-local
+   * in-memory store, which resumes within the process but not across a restart.
+   * For cross-page or cross-restart resume, pass a persistent implementation.
+   */
+  store?: CheckpointStore;
+  /** Alias for `store`. */
+  checkpointStore?: CheckpointStore;
+  /**
+   * Whether to resume already-confirmed intervals. Defaults to `true` when a
+   * `jobKey` is supplied. Set to `false` to ignore the journal and start over.
+   */
+  resume?: boolean;
+  /**
+   * Single-writer lease options. Defaults to a 30 second lease with no wait.
+   * Set to `false` to disable the lease; only do this when no two writers can
+   * share the same job key.
+   */
+  lease?: LeaseOptions | false;
+  /** Convenience alias for `lease.ttlMs`. */
+  leaseTtlMs?: number;
+  /** Convenience alias for `lease.ownerId`. */
+  leaseOwnerId?: string;
+  /** Convenience alias for `lease.waitMs`. */
+  leaseWaitMs?: number;
 }
 
 const requireIntegerInRange = (
@@ -158,6 +228,8 @@ const unsentError = (
   documents: Array<DocumentRecord>,
   expired: boolean,
   totalTimeout: number | undefined,
+  range?: Interval,
+  splitDepth?: number,
 ): BatchUpsertDocumentsError => {
   const cause = expired
     ? `\`totalTimeout\` of ${String(totalTimeout)}ms elapsed`
@@ -165,6 +237,8 @@ const unsentError = (
   const message = `Batch ${batchIndex} was not sent because ${cause}, so its ${documents.length} document(s) were not upserted. Retry them with the documents in \`failedItems\`.`;
   return {
     batchIndex,
+    range,
+    splitDepth,
     documents,
     disposition: 'unsent',
     error: new PineconeBatchUpsertUnsentError(message),
@@ -178,6 +252,13 @@ const unsentError = (
  *
  * At most `maxConcurrency` requests are in flight; a worker picks up the next
  * batch as soon as its own request settles.
+ *
+ * Supplying a `jobKey` and a durable `store` turns the call into a resumable
+ * job. Confirmed document intervals are journaled after each successful
+ * request, a single-writer lease prevents concurrent runs from stepping on
+ * each other, and a later run with the same key sends only intervals that are
+ * still unconfirmed. Requests rejected with HTTP 413 are split in half and
+ * retried until the server accepts the payload or a single document fails.
  *
  * @internal Callers reach this through the documents accessor on `Index`.
  */
@@ -220,16 +301,272 @@ export const batchUpsertDocuments = async (
     return emptyResponse();
   }
 
+  const durable = resolveDurableOptions(options);
+  const fingerprint = durable
+    ? fingerprintDocuments(options.documents)
+    : undefined;
   const batches = chunk(options.documents, batchSize);
   const deadline =
     totalTimeout === undefined ? undefined : Date.now() + totalTimeout;
 
-  // A slot left `undefined` is how an unsent batch is detected: workers claim
-  // batches in order, so a batch nobody claimed never had a request made for it.
-  const outcomes: Array<number | BatchUpsertDocumentsError | undefined> =
-    new Array(batches.length).fill(undefined);
+  let lease: LeaseHandle | undefined;
+  let checkpoint: BulkWriteCheckpoint | undefined;
+  let confirmQueue: Promise<void> = Promise.resolve();
+  let splitCount = 0;
+  let resumed = false;
+  let skippedCount = 0;
+  const docs = options.documents;
 
-  let nextBatch = 0;
+  const persistConfirmation = (range: Interval): Promise<void> => {
+    if (!durable || !checkpoint) {
+      return Promise.resolve();
+    }
+    const key = durable.jobKey;
+    const store = durable.store;
+    const task = confirmQueue.then(async () => {
+      if (lease) {
+        await lease.maybeRenew();
+      }
+      for (let attempt = 0; attempt < 16; attempt++) {
+        const current = await store.get<LooseBulkWriteCheckpoint>(key);
+        const currentCheckpoint = normalizeCheckpoint(
+          current,
+          key,
+          fingerprint!,
+          docs.length,
+        );
+        if (!currentCheckpoint) {
+          throw new PineconeCheckpointError(
+            key,
+            `The durable checkpoint for \`${key}\` disappeared before the write could be confirmed.`,
+          );
+        }
+        const update = addInterval(currentCheckpoint.confirmed, range);
+        if (!update.changed) {
+          checkpoint = currentCheckpoint;
+          return;
+        }
+        const next: BulkWriteCheckpoint = {
+          ...currentCheckpoint,
+          confirmed: update.intervals,
+          complete: false,
+          updatedAt: Date.now(),
+        };
+        if (await writeIfUnchanged(store, key, current, next)) {
+          checkpoint = next;
+          return;
+        }
+      }
+      throw new PineconeCheckpointError(
+        key,
+        `Could not persist confirmation for \`${key}\` after repeated compare-and-swap attempts.`,
+      );
+    });
+    confirmQueue = task.catch(() => undefined);
+    return task;
+  };
+
+  const ensureLease = async (): Promise<void> => {
+    if (durable && lease) {
+      await lease.maybeRenew();
+    }
+  };
+
+  const unsentRange = (
+    batchIndex: number,
+    start: number,
+    end: number,
+    splitDepth: number,
+  ): RangeFailure => {
+    const documents = docs.slice(start, end);
+    const unsent = unsentError(
+      batchIndex,
+      documents,
+      expired,
+      totalTimeout,
+      [start, end],
+      splitDepth,
+    );
+    return {
+      batchIndex,
+      documents,
+      disposition: 'unsent',
+      error: unsent.error,
+      errorMessage: unsent.errorMessage,
+      range: [start, end],
+      splitDepth,
+    };
+  };
+
+  const writeRange = async (
+    batchIndex: number,
+    start: number,
+    end: number,
+    splitDepth: number,
+  ): Promise<RangeOutcome> => {
+    if (aborted) {
+      return { attempted: false, upsertedCount: 0, failures: [] };
+    }
+    if (deadline !== undefined && Date.now() >= deadline) {
+      expired = true;
+      return { attempted: false, upsertedCount: 0, failures: [] };
+    }
+
+    // A slot left `undefined` is how an unsent batch is detected: workers claim
+    // batches in order, so a batch nobody claimed never had a request made for it.
+    const documents = docs.slice(start, end);
+    try {
+      await ensureLease();
+      const { upsertedCount } = await upsertDocuments(api, namespace, {
+        documents,
+      });
+      if (durable) {
+        await persistConfirmation([start, end]);
+      }
+      return { attempted: true, upsertedCount, failures: [] };
+    } catch (e) {
+      const error = e as Error;
+      if (
+        isPayloadTooLarge(error) &&
+        documents.length > 1 &&
+        splitDepth < MAX_SPLIT_DEPTH
+      ) {
+        splitCount += 1;
+        const midpoint = start + Math.floor((end - start) / 2);
+        const left = await writeRange(
+          batchIndex,
+          start,
+          midpoint,
+          splitDepth + 1,
+        );
+        const right = await writeRange(
+          batchIndex,
+          midpoint,
+          end,
+          splitDepth + 1,
+        );
+        return {
+          attempted: left.attempted || right.attempted,
+          upsertedCount: left.upsertedCount + right.upsertedCount,
+          failures: [
+            ...(left.attempted
+              ? left.failures
+              : right.attempted
+                ? [unsentRange(batchIndex, start, midpoint, splitDepth + 1)]
+                : []),
+            ...(right.attempted
+              ? right.failures
+              : left.attempted
+                ? [unsentRange(batchIndex, midpoint, end, splitDepth + 1)]
+                : []),
+          ],
+        };
+      }
+      const failure: RangeFailure = {
+        batchIndex,
+        documents,
+        disposition: 'rejected',
+        error,
+        errorMessage: error.message,
+        range: [start, end],
+        splitDepth,
+      };
+      return { attempted: true, upsertedCount: 0, failures: [failure] };
+    }
+  };
+
+  let planned: Array<PlannedRange>;
+  try {
+    if (durable) {
+      if (durable.lease !== false) {
+        lease = await acquireLease(
+          durable.store,
+          durable.jobKey,
+          durable.lease,
+        );
+      }
+      const existing = await durable.store.get<LooseBulkWriteCheckpoint>(
+        durable.jobKey,
+      );
+      let normalized = normalizeCheckpoint(
+        existing,
+        durable.jobKey,
+        fingerprint!,
+        docs.length,
+      );
+      if (!normalized || !durable.resume) {
+        normalized = {
+          version: 1,
+          jobKey: durable.jobKey,
+          fingerprint: fingerprint!,
+          totalCount: docs.length,
+          confirmed: [],
+          complete: false,
+          updatedAt: Date.now(),
+        };
+        await durable.store.set(durable.jobKey, normalized);
+      }
+      checkpoint = normalized;
+      resumed = checkpoint.confirmed.length > 0 || checkpoint.complete;
+      skippedCount = intervalLength(checkpoint.confirmed);
+
+      if (checkpoint.complete || skippedCount >= docs.length) {
+        const response: BatchUpsertDocumentsResponse = {
+          totalCount: docs.length,
+          upsertedCount: 0,
+          failedCount: 0,
+          totalBatchCount: 0,
+          successfulBatchCount: 0,
+          failedBatchCount: 0,
+          errors: [],
+          failedItems: [],
+          timedOut: false,
+          jobKey: durable.jobKey,
+          resumed: true,
+          skippedCount: docs.length,
+          confirmedRanges: checkpoint.confirmed,
+          splitCount: 0,
+        };
+        if (lease) {
+          await lease.release();
+        }
+        return response;
+      }
+    }
+
+    planned = [];
+    for (let index = 0; index < batches.length; index++) {
+      const start = index * batchSize;
+      const end = start + batches[index].length;
+      if (!durable || !checkpoint) {
+        planned.push({ batchIndex: planned.length, start, end });
+        continue;
+      }
+      for (const [gapStart, gapEnd] of unconfirmedRanges(
+        [start, end],
+        checkpoint.confirmed,
+      )) {
+        planned.push({
+          batchIndex: planned.length,
+          start: gapStart,
+          end: gapEnd,
+        });
+      }
+    }
+  } catch (e) {
+    if (lease) {
+      await lease.release();
+    }
+    throw e;
+  }
+
+  // A slot left `undefined` is how an unsent range is detected: workers claim
+  // ranges in order, so a range nobody claimed never had a request made for it.
+  const outcomes: Array<RangeOutcome | undefined> = new Array(
+    planned.length,
+  ).fill(undefined);
+
+  let nextRange = 0;
   let expired = false;
   let aborted = false;
 
@@ -242,71 +579,133 @@ export const batchUpsertDocuments = async (
         expired = true;
         return;
       }
-      const batchIndex = nextBatch;
-      if (batchIndex >= batches.length) {
+      const rangeIndex = nextRange;
+      if (rangeIndex >= planned.length) {
         return;
       }
-      nextBatch += 1;
-      const documents = batches[batchIndex];
-      try {
-        const { upsertedCount } = await upsertDocuments(api, namespace, {
-          documents,
-        });
-        outcomes[batchIndex] = upsertedCount;
-      } catch (e) {
-        const error = e as Error;
-        outcomes[batchIndex] = {
-          batchIndex,
-          documents,
-          disposition: 'rejected',
-          error,
-          errorMessage: error.message,
-        };
-        if (onError === 'throw') {
-          aborted = true;
-          return;
-        }
+      nextRange += 1;
+      const plannedRange = planned[rangeIndex];
+      const outcome = await writeRange(
+        plannedRange.batchIndex,
+        plannedRange.start,
+        plannedRange.end,
+        0,
+      );
+      outcomes[rangeIndex] = outcome;
+      if (outcome.failures.length > 0 && onError === 'throw') {
+        aborted = true;
+        return;
       }
     }
   };
 
-  const workerCount = Math.min(maxConcurrency, batches.length);
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  try {
+    const workerCount = Math.min(maxConcurrency, planned.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    await confirmQueue;
 
-  const errors: Array<BatchUpsertDocumentsError> = [];
-  const failedItems: Array<DocumentRecord> = [];
-  let upsertedCount = 0;
-  let failedCount = 0;
+    const errors: Array<BatchUpsertDocumentsError> = [];
+    const failedItems: Array<DocumentRecord> = [];
+    let upsertedCount = 0;
+    let failedCount = 0;
+    let failedBatchCount = 0;
 
-  for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
-    const outcome = outcomes[batchIndex];
-    if (typeof outcome === 'number') {
-      upsertedCount += outcome;
-      continue;
+    for (let rangeIndex = 0; rangeIndex < planned.length; rangeIndex++) {
+      const plannedRange = planned[rangeIndex];
+      const outcome = outcomes[rangeIndex];
+      if (!outcome || !outcome.attempted) {
+        const documents = docs.slice(plannedRange.start, plannedRange.end);
+        const failure = unsentError(
+          plannedRange.batchIndex,
+          documents,
+          expired,
+          totalTimeout,
+          [plannedRange.start, plannedRange.end],
+        );
+        errors.push(failure);
+        failedItems.push(...documents);
+        failedCount += documents.length;
+        failedBatchCount += 1;
+        continue;
+      }
+      upsertedCount += outcome.upsertedCount;
+      if (outcome.failures.length === 0) {
+        continue;
+      }
+      failedBatchCount += 1;
+      for (const failure of outcome.failures) {
+        errors.push({
+          batchIndex: failure.batchIndex,
+          range: failure.range,
+          splitDepth: failure.splitDepth,
+          documents: failure.documents,
+          disposition: failure.disposition,
+          error: failure.error,
+          errorMessage: failure.errorMessage,
+        });
+        failedItems.push(...failure.documents);
+        failedCount += failure.documents.length;
+      }
     }
-    const documents = batches[batchIndex];
-    const failure =
-      outcome ?? unsentError(batchIndex, documents, expired, totalTimeout);
-    errors.push(failure);
-    failedItems.push(...documents);
-    failedCount += documents.length;
+
+    const complete =
+      durable &&
+      checkpoint !== undefined &&
+      intervalLength(checkpoint.confirmed) >= docs.length;
+    if (durable && checkpoint && complete && !checkpoint.complete) {
+      const next: BulkWriteCheckpoint = {
+        ...checkpoint,
+        complete: true,
+        updatedAt: Date.now(),
+      };
+      if (
+        await writeIfUnchanged(durable.store, durable.jobKey, checkpoint, next)
+      ) {
+        checkpoint = next;
+      } else {
+        const latest = await durable.store.get<LooseBulkWriteCheckpoint>(
+          durable.jobKey,
+        );
+        checkpoint =
+          normalizeCheckpoint(
+            latest,
+            durable.jobKey,
+            fingerprint!,
+            docs.length,
+          ) ?? checkpoint;
+      }
+    }
+
+    const response: BatchUpsertDocumentsResponse = {
+      totalCount: docs.length,
+      upsertedCount,
+      failedCount,
+      totalBatchCount: planned.length,
+      successfulBatchCount: planned.length - failedBatchCount,
+      failedBatchCount,
+      errors,
+      failedItems,
+      timedOut: expired && errors.some((e) => e.disposition === 'unsent'),
+    };
+
+    if (splitCount > 0) {
+      response.splitCount = splitCount;
+    }
+    if (durable && checkpoint) {
+      response.jobKey = durable.jobKey;
+      response.resumed = resumed;
+      response.skippedCount = skippedCount;
+      response.confirmedRanges = checkpoint.confirmed;
+    }
+
+    if (onError === 'throw' && errors.length > 0) {
+      throw new PineconeBatchUpsertError(response);
+    }
+
+    return response;
+  } finally {
+    if (lease) {
+      await lease.release();
+    }
   }
-
-  const response: BatchUpsertDocumentsResponse = {
-    totalCount: options.documents.length,
-    upsertedCount,
-    failedCount,
-    totalBatchCount: batches.length,
-    successfulBatchCount: batches.length - errors.length,
-    failedBatchCount: errors.length,
-    errors,
-    failedItems,
-    timedOut: expired && errors.some((e) => e.disposition === 'unsent'),
-  };
-
-  if (onError === 'throw' && errors.length > 0) {
-    throw new PineconeBatchUpsertError(response);
-  }
-
-  return response;
 };

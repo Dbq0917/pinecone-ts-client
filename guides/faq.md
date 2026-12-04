@@ -209,6 +209,8 @@ async function batchUpsert(records: PineconeRecord[], batchSize: number = 100) {
 
 For very large datasets (millions of vectors), consider using the [bulk import](./data-operations/bulk-import.md) feature.
 
+When a large write must survive an interruption, use a durable job journal instead of a plain loop. `index.documents.batchUpsert` accepts a stable `jobKey` and a persistent `CheckpointStore`; it records confirmed document intervals, allows one writer at a time, resumes only unconfirmed intervals, and splits requests rejected with HTTP 413. See [Resumable batch upserts](./data-operations/working-with-documents.md#resumable-batch-upserts).
+
 ## Why are my queries slow?
 
 Common causes and solutions:

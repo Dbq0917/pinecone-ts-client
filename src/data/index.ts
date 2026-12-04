@@ -30,6 +30,11 @@ import {
   SearchRecordsCommand,
   SearchRecordsOptions,
 } from './vectors/searchRecords';
+import {
+  BatchUpsertRecordsCommand,
+  BatchUpsertRecordsOptions,
+  BatchUpsertRecordsResponse,
+} from './vectors/batchUpsert';
 import type { PineconeConfiguration, RecordMetadata } from './vectors/types';
 import { StartImportCommand, StartImportOptions } from './bulk/startImport';
 import { ListImportsCommand } from './bulk/listImports';
@@ -103,6 +108,11 @@ export type {
 } from './vectors/fetchByMetadata';
 export type { UpdateOptions } from './vectors/update';
 export type { UpsertOptions } from './vectors/upsert';
+export type {
+  BatchUpsertRecordsOptions,
+  BatchUpsertRecordsResponse,
+  BatchUpsertRecordsError,
+} from './vectors/batchUpsert';
 export type { UpsertRecordsOptions } from './vectors/upsertRecords';
 export type {
   ScoredPineconeRecord,
@@ -198,6 +208,8 @@ export class Index<T extends RecordMetadata = RecordMetadata> {
   private _updateCommand: UpdateCommand<T>;
   /** @hidden */
   private _upsertCommand: UpsertCommand<T>;
+  /** @hidden */
+  private _batchUpsertCommand: BatchUpsertRecordsCommand<T>;
   /**
    * Document operations for a schema-based index, scoped to this client's namespace.
    *
@@ -311,6 +323,10 @@ export class Index<T extends RecordMetadata = RecordMetadata> {
       this.target.namespace,
     );
     this._upsertCommand = new UpsertCommand<T>(
+      dataOperationsProvider,
+      this.target.namespace,
+    );
+    this._batchUpsertCommand = new BatchUpsertRecordsCommand<T>(
       dataOperationsProvider,
       this.target.namespace,
     );
@@ -509,6 +525,50 @@ export class Index<T extends RecordMetadata = RecordMetadata> {
    */
   async upsert(options: UpsertOptions<T>) {
     return await this._upsertCommand.run(options);
+  }
+
+  /**
+   * Upserts vector records in bounded, concurrent batches with durable resume.
+   *
+   * Supplying `jobKey` and a persistent `store` records confirmed record
+   * intervals after every successful request. If the import is interrupted,
+   * call again with the same `jobKey` and the same `records` array; only
+   * intervals that did not land are resent. A single-writer lease prevents two
+   * writers from duplicating one interval, and HTTP 413 payloads are split in
+   * half and retried.
+   *
+   * @param options - Records, batch sizing, failure handling, an optional
+   * namespace override, and optional `jobKey`/`store`/`lease` resume settings.
+   * @returns Batch counts, failed records ready for retry, and the durable job
+   * key and confirmed intervals when resume is enabled.
+   * @throws {@link Errors.PineconeArgumentError} when records are empty or a
+   * record is missing its ID or vector values.
+   * @throws {@link Errors.PineconeLeaseUnavailableError} when another writer
+   * holds the job's lease.
+   *
+   * @example
+   * ```typescript
+   * import { Pinecone } from '@pinecone-database/pinecone';
+   * const pc = new Pinecone();
+   * const index = pc.index({ name: 'product-catalog', namespace: 'products-en' });
+   *
+   * const result = await index.batchUpsert({
+   *   records: [
+   *     { id: 'trail-shoe-42', values: [0.12, 0.34, 0.56] },
+   *     { id: 'trail-shoe-43', values: [0.22, 0.44, 0.66] },
+   *   ],
+   *   jobKey: 'vector-import-2026-12-05',
+   * });
+   * console.log(result.upsertedCount, result.skippedCount);
+   * ```
+   *
+   * @see {@link Index.upsert} for a single request; {@link Documents.batchUpsert}
+   * for schema-based documents.
+   */
+  async batchUpsert(
+    options: BatchUpsertRecordsOptions<T>,
+  ): Promise<BatchUpsertRecordsResponse<T>> {
+    return await this._batchUpsertCommand.run(options);
   }
 
   /**

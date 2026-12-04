@@ -6,6 +6,7 @@ import type { ChatModel } from '../../pinecone-generated-ts-fetch/assistant_data
 import { AsstDataOperationsProvider } from './asstDataOperationsProvider';
 import type { ChatOptions } from './types';
 import { PineconeArgumentError } from '../../errors';
+import { fingerprintValue } from '../../utils/checkpoint';
 
 export const chat = (
   assistantName: string,
@@ -50,6 +51,55 @@ export const validateChatOptions = (options: ChatOptions) => {
   if (options.model && typeof options.model !== 'string') {
     throw new PineconeArgumentError(
       `Invalid model: "${options.model}". Must be a string.`,
+    );
+  }
+};
+
+/**
+ * Validates the optional resume settings shared by both streaming chat
+ * methods.
+ *
+ * @internal
+ */
+export const validateChatCheckpointOptions = (
+  options:
+    | ChatOptions
+    | {
+        conversationId?: string;
+        checkpointStore?: unknown;
+        resume?: boolean;
+        checkpointMaxDeliveredIds?: number;
+      },
+) => {
+  if (
+    options.conversationId !== undefined &&
+    (typeof options.conversationId !== 'string' ||
+      options.conversationId.trim() === '')
+  ) {
+    throw new PineconeArgumentError(
+      '`conversationId` must be a non-empty string when stream resume is enabled.',
+    );
+  }
+  if (
+    options.checkpointStore !== undefined &&
+    options.conversationId === undefined
+  ) {
+    throw new PineconeArgumentError(
+      '`checkpointStore` requires a `conversationId` so the cursor can be saved per conversation.',
+    );
+  }
+  if (options.resume !== undefined && typeof options.resume !== 'boolean') {
+    throw new PineconeArgumentError(
+      `\`resume\` must be a boolean. Received: ${String(options.resume)}.`,
+    );
+  }
+  if (
+    options.checkpointMaxDeliveredIds !== undefined &&
+    (!Number.isInteger(options.checkpointMaxDeliveredIds) ||
+      options.checkpointMaxDeliveredIds <= 0)
+  ) {
+    throw new PineconeArgumentError(
+      `\`checkpointMaxDeliveredIds\` must be a positive integer. Received: ${String(options.checkpointMaxDeliveredIds)}.`,
     );
   }
 };
@@ -117,3 +167,33 @@ export const modelValidation = (options: ChatOptions): string => {
   const model: string = options.model || 'gpt-4o';
   return model;
 };
+
+/**
+ * Fingerprints the user turn that produced a stream, ignoring assistant
+ * content that may have been added after a partial response.
+ *
+ * A reconnect often re-sends the same prompt plus the part of the answer the
+ * user already saw. Hashing the whole request body would treat that as a new
+ * turn and replay the cursor. Hashing the user messages keeps the cursor tied
+ * to the question while a genuinely new prompt still starts fresh.
+ *
+ * @internal
+ */
+export const chatTurnFingerprint = (params: {
+  assistantName: string;
+  endpoint: string;
+  messages: Array<{ role?: string; content?: string }>;
+  model: string;
+  temperature?: number;
+  filter?: object;
+}): string =>
+  fingerprintValue({
+    assistantName: params.assistantName,
+    endpoint: params.endpoint,
+    model: params.model,
+    temperature: params.temperature,
+    filter: params.filter,
+    userTurns: params.messages
+      .filter((message) => (message.role ?? '').toLowerCase() === 'user')
+      .map((message) => message.content ?? ''),
+  });

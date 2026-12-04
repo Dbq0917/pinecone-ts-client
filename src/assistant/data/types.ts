@@ -4,6 +4,7 @@ import type {
   ContentFilterResults,
   HighlightModel,
 } from '../../pinecone-generated-ts-fetch/assistant_data';
+import type { CheckpointStore } from '../../utils/checkpoint';
 
 /**
  * Options for filtering files in the list operation.
@@ -191,6 +192,36 @@ export interface ChatOptions {
    * Controls the context snippets used to generate an answer.
    */
   contextOptions?: ChatContextOptions;
+  /**
+   * Stable identifier for a conversation, used by {@link Assistant.chatStream}
+   * to keep a durable cursor.
+   *
+   * When supplied, the SDK records which streamed fragments were delivered.
+   * A later stream for the same conversation skips fragments that were already
+   * delivered, so a retry does not replay content the user has already seen.
+   */
+  conversationId?: string;
+  /**
+   * Durable store for the conversation cursor. Defaults to a process-local
+   * in-memory store; pass a persistent implementation for cross-page or
+   * cross-restart resume.
+   */
+  checkpointStore?: CheckpointStore;
+  /**
+   * Overrides the checkpoint key. Defaults to `conversationId`.
+   */
+  checkpointKey?: string;
+  /**
+   * Whether to resume from a previously stored cursor. Defaults to `true`
+   * when `conversationId` is supplied.
+   */
+  resume?: boolean;
+  /**
+   * Caps how many confirmed fragment identifiers are retained per
+   * conversation. Defaults to 10,000. The cursor still suppresses replay of
+   * the confirmed prefix after older identifiers are evicted.
+   */
+  checkpointMaxDeliveredIds?: number;
 }
 
 /**
@@ -220,6 +251,16 @@ export interface ChatCompletionOptions {
    * Filter the files used for retrieval by metadata, such as `{ category: 'returns' }`.
    */
   filter?: object;
+  /** Stable identifier for a conversation, used by {@link Assistant.chatCompletionStream}. */
+  conversationId?: string;
+  /** Durable store for the conversation cursor. */
+  checkpointStore?: CheckpointStore;
+  /** Overrides the checkpoint key. Defaults to `conversationId`. */
+  checkpointKey?: string;
+  /** Whether to resume from a previously stored cursor. Defaults to `true`. */
+  resume?: boolean;
+  /** Caps how many confirmed fragment identifiers are retained. */
+  checkpointMaxDeliveredIds?: number;
 }
 
 /**

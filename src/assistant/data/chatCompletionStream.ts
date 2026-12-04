@@ -14,6 +14,8 @@ import type {
 import { handleApiError } from '../../errors';
 import type { ReadableStream } from 'node:stream/web';
 import {
+  chatTurnFingerprint,
+  validateChatCheckpointOptions,
   messagesValidation,
   modelValidation,
   validateChatOptions,
@@ -29,6 +31,7 @@ export const chatCompletionStream = (
   ): Promise<ChatStream<StreamedChatCompletionResponse>> => {
     const fetch = getFetch(config);
     validateChatOptions(options);
+    validateChatCheckpointOptions(options);
 
     const hostUrl = await apiProvider.provideHostUrl();
     const chatUrl = `${hostUrl}/chat/${encodeURIComponent(
@@ -44,23 +47,46 @@ export const chatCompletionStream = (
       'Content-Type': 'application/json',
     };
 
+    const messages = messagesValidation(options);
+    const model = modelValidation(options);
+    const requestBody = {
+      messages,
+      stream: true,
+      model,
+      temperature: options.temperature,
+      filter: options.filter,
+    };
+
     // Retries are handled by the wrapped fetch from getFetch()
     const response = await fetch(chatUrl, {
       method: 'POST',
       headers: requestHeaders,
-      body: JSON.stringify({
-        messages: messagesValidation(options),
-        stream: true,
-        model: modelValidation(options),
-        temperature: options.temperature,
-        filter: options.filter,
-      }),
+      body: JSON.stringify(requestBody),
     });
 
     if (response.ok && response.body) {
       const { Readable } = await import('node:stream');
       const nodeReadable = Readable.fromWeb(response.body as ReadableStream);
-      return new ChatStream<StreamedChatCompletionResponse>(nodeReadable);
+      return new ChatStream<StreamedChatCompletionResponse>(
+        nodeReadable,
+        options.conversationId
+          ? {
+              conversationId: options.conversationId,
+              requestFingerprint: chatTurnFingerprint({
+                assistantName,
+                endpoint: 'chat/completions',
+                messages,
+                model,
+                temperature: options.temperature,
+                filter: options.filter,
+              }),
+              store: options.checkpointStore,
+              key: options.checkpointKey,
+              resume: options.resume,
+              maxDeliveredIds: options.checkpointMaxDeliveredIds,
+            }
+          : undefined,
+      );
     } else {
       const err = await handleApiError(
         new ResponseError(response, 'Response returned an error'),

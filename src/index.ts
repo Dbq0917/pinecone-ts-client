@@ -9,6 +9,7 @@ export { BackupSchedules } from './control/backupSchedules';
 export { Assistants } from './assistant/control/assistants';
 export { Inference } from './inference';
 export { Assistant, ChatStream } from './assistant';
+export { InMemoryCheckpointStore } from './utils/checkpoint';
 export * as Errors from './errors';
 
 // Interface exports
@@ -82,7 +83,17 @@ export type {
   ContentChunk,
   CitationChunk,
   MessageEndChunk,
+  ChatStreamCheckpoint,
+  ChatStreamCheckpointOptions,
 } from './assistant';
+export type {
+  Awaitable,
+  BulkWriteCheckpoint,
+  CheckpointStore,
+  Interval,
+  LeaseHandle,
+  LeaseOptions,
+} from './utils/checkpoint';
 export type {
   ChatModel,
   ChatCompletionModel,
@@ -280,6 +291,9 @@ export type {
   UpdateOptions,
   UpsertOptions,
   UpsertRecordsOptions,
+  BatchUpsertRecordsOptions,
+  BatchUpsertRecordsResponse,
+  BatchUpsertRecordsError,
   QueryByRecordId,
   QueryByVectorValues,
   QueryOptions,

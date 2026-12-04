@@ -11,6 +11,8 @@ import type { ChatOptions, StreamedChatResponse } from './types';
 import { handleApiError } from '../../errors';
 import type { ReadableStream } from 'node:stream/web';
 import {
+  chatTurnFingerprint,
+  validateChatCheckpointOptions,
   messagesValidation,
   modelValidation,
   validateChatOptions,
@@ -26,6 +28,7 @@ export const chatStream = (
   ): Promise<ChatStream<StreamedChatResponse>> => {
     const fetch = getFetch(config);
     validateChatOptions(options);
+    validateChatCheckpointOptions(options);
 
     const hostUrl = await apiProvider.provideHostUrl();
     const chatUrl = `${hostUrl}/chat/${encodeURIComponent(assistantName)}`;
@@ -50,26 +53,49 @@ export const chatStream = (
       };
     }
 
+    const messages = messagesValidation(options);
+    const model = modelValidation(options);
+    const requestBody = {
+      messages,
+      stream: true,
+      model,
+      temperature: options.temperature,
+      filter: options.filter,
+      json_response: options.jsonResponse,
+      include_highlights: options.includeHighlights,
+      context_options: contextOptions,
+    };
+
     // Note: This operation uses direct fetch() for streaming support.
     const response = await fetch(chatUrl, {
       method: 'POST',
       headers: requestHeaders,
-      body: JSON.stringify({
-        messages: messagesValidation(options),
-        stream: true,
-        model: modelValidation(options),
-        temperature: options.temperature,
-        filter: options.filter,
-        json_response: options.jsonResponse,
-        include_highlights: options.includeHighlights,
-        context_options: contextOptions,
-      }),
+      body: JSON.stringify(requestBody),
     });
 
     if (response.ok && response.body) {
       const { Readable } = await import('node:stream');
       const nodeReadable = Readable.fromWeb(response.body as ReadableStream);
-      return new ChatStream<StreamedChatResponse>(nodeReadable);
+      return new ChatStream<StreamedChatResponse>(
+        nodeReadable,
+        options.conversationId
+          ? {
+              conversationId: options.conversationId,
+              requestFingerprint: chatTurnFingerprint({
+                assistantName,
+                endpoint: 'chat',
+                messages,
+                model,
+                temperature: options.temperature,
+                filter: options.filter,
+              }),
+              store: options.checkpointStore,
+              key: options.checkpointKey,
+              resume: options.resume,
+              maxDeliveredIds: options.checkpointMaxDeliveredIds,
+            }
+          : undefined,
+      );
     } else {
       const err = await handleApiError(
         new ResponseError(response, 'Response returned an error'),

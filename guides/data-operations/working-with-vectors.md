@@ -162,6 +162,35 @@ console.log(upsertResponse);
 // { upsertedCount: 2 }
 ```
 
+### Resumable batch upserts
+
+Use `index.batchUpsert` for large imports. It chunks records into bounded, concurrent requests. With a stable `jobKey` and a durable `store`, confirmed record intervals are journaled after every successful request, so an interrupted import resumes from the first unconfirmed interval instead of rewriting everything from record one.
+
+```typescript
+import { InMemoryCheckpointStore, Pinecone } from '@pinecone-database/pinecone';
+
+const pc = new Pinecone({ apiKey: 'YOUR_API_KEY' });
+const index = pc.index({ name: 'example-index' });
+
+// Replace with a Redis/database-backed CheckpointStore when progress must
+// survive a process restart.
+const store = new InMemoryCheckpointStore();
+
+const result = await index.batchUpsert({
+  records: [
+    { id: 'vec1', values: [0.1, 0.2, 0.3, 0.4] },
+    { id: 'vec2', values: [0.2, 0.3, 0.4, 0.5] },
+  ],
+  batchSize: 50,
+  jobKey: 'vector-import-2026-12-05',
+  store,
+});
+
+console.log(result.upsertedCount, result.skippedCount, result.failedItems);
+```
+
+Retry with the same full `records` array and the same `jobKey`; confirmed intervals are skipped and `skippedCount` reports how many records were not resent. A job key is refused if it is reused with different input. Only one writer may hold the lease at a time (`Errors.PineconeLeaseUnavailableError`), and HTTP 413 payloads are bisected until they fit.
+
 ## Query vectors
 
 ### Querying with vector values

@@ -80,6 +80,10 @@ export type {
 } from '../pinecone-generated-ts-fetch/assistant_data';
 
 export { ChatStream } from './chatStream';
+export type {
+  ChatStreamCheckpoint,
+  ChatStreamCheckpointOptions,
+} from './chatStream';
 
 /**
  * An assistant answers questions using the files you provide.

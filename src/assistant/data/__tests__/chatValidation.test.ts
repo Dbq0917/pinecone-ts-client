@@ -1,4 +1,5 @@
 import {
+  chatTurnFingerprint,
   messagesValidation,
   modelValidation,
   validateChatOptions,
@@ -10,6 +11,28 @@ import { ManageAssistantsApi } from '../../../pinecone-generated-ts-fetch/assist
 import { AsstDataOperationsProvider } from '../asstDataOperationsProvider';
 
 describe(`chat validation tests`, () => {
+  test('turn fingerprint ignores assistant content added by a partial reply', () => {
+    const base = {
+      assistantName: 'support',
+      endpoint: 'chat',
+      model: 'gpt-4o',
+    };
+    expect(
+      chatTurnFingerprint({
+        ...base,
+        messages: [{ role: 'user', content: 'How do I return an order?' }],
+      }),
+    ).toEqual(
+      chatTurnFingerprint({
+        ...base,
+        messages: [
+          { role: 'user', content: 'How do I return an order?' },
+          { role: 'assistant', content: 'Start by opening' },
+        ],
+      }),
+    );
+  });
+
   describe('validateChatOptions', () => {
     test('accepts any string model', () => {
       const input: ChatOptions = {

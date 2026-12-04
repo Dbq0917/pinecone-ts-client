@@ -280,6 +280,32 @@ for await (const chunk of chatCompletionStream) {
 // Each chunk will have the OpenAI-compatible completion shape
 ```
 
+### Resume without replaying delivered text
+
+Streaming output can be interrupted by a flaky connection or by the user leaving the page. Supply a stable `conversationId` and a durable `checkpointStore` to journal the delivered fragments. A later stream for the same conversation and the same request skips the confirmed prefix and drops repeated fragment identifiers, so the user does not see the same text twice.
+
+```typescript
+import { InMemoryCheckpointStore, Pinecone } from '@pinecone-database/pinecone';
+
+const pc = new Pinecone({ apiKey: 'YOUR_API_KEY' });
+const assistant = pc.assistant({ name: 'my-assistant' });
+
+// Replace with a persistent CheckpointStore for cross-page or cross-restart resume.
+const store = new InMemoryCheckpointStore();
+
+const stream = await assistant.chatStream({
+  messages: [{ role: 'user', content: 'What is the capital of France?' }],
+  conversationId: 'support-thread-42',
+  checkpointStore: store,
+});
+
+for await (const chunk of stream) {
+  console.log(chunk);
+}
+```
+
+Breaking out of the loop closes the response body so the server stops generating an answer nobody is reading. The cursor is already confirmed, so the next stream resumes from the first undelivered fragment. If the conversation moves to a new turn with different messages, the request fingerprint changes and the cursor starts fresh rather than skipping content from the new answer.
+
 ## Conversation Context
 
 You can maintain conversation context by including previous messages:

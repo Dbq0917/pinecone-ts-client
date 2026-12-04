@@ -69,6 +69,37 @@ Use upsert to write documents and `index.documents.update` for partial changes. 
 
 Writes become visible to reads and search asynchronously. `waitUntilReady` waits for index creation, not for later writes to become searchable. If your workflow needs to search immediately after a write, poll the intended search with a bounded timeout until the expected document appears. A successful fetch alone does not establish search readiness.
 
+### Resumable batch upserts
+
+Use `index.documents.batchUpsert` for large writes. It chunks documents into bounded, concurrent requests. Supplying a stable `jobKey` and a durable `store` records confirmed document intervals after every successful request, so a retry after a dropped connection, page reload, or process restart sends only the intervals that did not land.
+
+```typescript
+import { InMemoryCheckpointStore, Pinecone } from '@pinecone-database/pinecone';
+
+const pc = new Pinecone({ apiKey: 'YOUR_API_KEY' });
+const index = pc.index({ name: 'document-search', namespace: 'articles' });
+
+// Replace with a Redis/database-backed CheckpointStore when progress must
+// survive a process restart. InMemoryCheckpointStore resumes in-process.
+const store = new InMemoryCheckpointStore();
+
+const result = await index.documents.batchUpsert({
+  documents: [
+    { _id: 'article-1', title: 'Growing apples', category: 'gardening' },
+    { _id: 'article-2', title: 'Growing pears', category: 'gardening' },
+  ],
+  batchSize: 50,
+  jobKey: 'article-import-2026-12-05',
+  store,
+});
+
+console.log(result.upsertedCount, result.failedItems);
+```
+
+Pass the same full `documents` array and the same `jobKey` on a retry. The SDK skips intervals already confirmed in the journal; `result.skippedCount` reports how many documents were not resent. A job key is refused if it is reused with a different document set.
+
+Only one writer may hold a job at a time. A second writer fails with `Errors.PineconeLeaseUnavailableError`; use `lease: { waitMs, ttlMs }` to wait or to tune the lease. If the server rejects a request with HTTP 413, the SDK bisects the interval and retries the halves until they fit or a single document is too large. Set `resume: false` to deliberately ignore an existing journal and start over.
+
 ## Search text and filter results
 
 Use `text` scoring for BM25 text similarity. Specify one or more searchable fields and a non-empty query, then choose `topK` and the fields to return.
