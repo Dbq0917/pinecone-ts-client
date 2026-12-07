@@ -9,6 +9,7 @@ export { BackupSchedules } from './control/backupSchedules';
 export { Assistants } from './assistant/control/assistants';
 export { Inference } from './inference';
 export { Assistant, ChatStream } from './assistant';
+export { InMemoryCheckpointStore } from './utils/checkpoint';
 export * as Errors from './errors';
 
 // Interface exports
@@ -280,6 +281,9 @@ export type {
   UpdateOptions,
   UpsertOptions,
   UpsertRecordsOptions,
+  BatchUpsertRecordsOptions,
+  BatchUpsertRecordsResponse,
+  BatchUpsertRecordsError,
   QueryByRecordId,
   QueryByVectorValues,
   QueryOptions,
@@ -329,6 +333,14 @@ export type {
   BatchUpsertDisposition,
   BatchUpsertErrorMode,
 } from './data/documents/batchUpsertDocuments';
+export type {
+  Awaitable,
+  BulkWriteCheckpoint,
+  CheckpointStore,
+  Interval,
+  LeaseHandle,
+  LeaseOptions,
+} from './utils/checkpoint';
 export type {
   ConfigureIndexRequest,
   CreateCollectionRequest,

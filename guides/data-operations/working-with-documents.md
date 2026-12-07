@@ -69,6 +69,43 @@ Use upsert to write documents and `index.documents.update` for partial changes. 
 
 Writes become visible to reads and search asynchronously. `waitUntilReady` waits for index creation, not for later writes to become searchable. If your workflow needs to search immediately after a write, poll the intended search with a bounded timeout until the expected document appears. A successful fetch alone does not establish search readiness.
 
+### Resumable batch upserts
+
+Use `index.documents.batchUpsert` for large document writes. With a stable
+`jobKey` and a durable `store`, it records confirmed ranges and per-document
+content fingerprints after each successful request. A retry with the same
+`documents` and `jobKey` sends only documents that did not land or whose content
+changed.
+
+```typescript
+import { InMemoryCheckpointStore, Pinecone } from '@pinecone-database/pinecone';
+
+const pc = new Pinecone({ apiKey: 'YOUR_API_KEY' });
+const index = pc.index({ name: 'document-search', namespace: 'articles' });
+const store = new InMemoryCheckpointStore();
+
+const result = await index.documents.batchUpsert({
+  documents: [
+    { _id: 'article-1', title: 'Growing apples', category: 'gardening' },
+    { _id: 'article-2', title: 'Growing pears', category: 'gardening' },
+  ],
+  batchSize: 50,
+  maxRetries: 2,
+  jobKey: 'article-import-2026-12-05',
+  store,
+});
+
+console.log(result.upsertedCount, result.skippedCount, result.stoppedAtBatch);
+```
+
+Use a persistent `CheckpointStore` for restart safety. The single-writer lease
+prevents duplicate batches when two jobs target the same table. A bounded
+`maxRetries` stops the run at the failing batch when quota or an outage keeps
+rejecting requests, instead of walking through every remaining batch. Older
+`lastCompletedBatch` checkpoints are recognized; if the recorded checksum no
+longer matches, the SDK clears the stale journal and does not continue from the
+old range.
+
 ## Search text and filter results
 
 Use `text` scoring for BM25 text similarity. Specify one or more searchable fields and a non-empty query, then choose `topK` and the fields to return.

@@ -32,8 +32,12 @@ export class PineconeBatchUpsertError extends BasePineconeError {
    * @param response - The partial result assembled before the call gave up.
    */
   constructor(response: BatchUpsertDocumentsResponse) {
+    const stopped =
+      response.stoppedAtBatchIndex !== undefined
+        ? ` Stopped at batch ${response.stoppedAtBatch ?? response.stoppedAtBatchIndex}.`
+        : '';
     super(
-      `Batched upsert failed: ${response.failedBatchCount} of ${response.totalBatchCount} batches did not land, leaving ${response.failedItems.length} document(s) unwritten. Inspect \`error.response.errors\` for the cause of each, and retry with \`error.response.failedItems\`.`,
+      `Batched upsert failed: ${response.failedBatchCount} of ${response.totalBatchCount} batches did not land, leaving ${response.failedItems.length} document(s) unwritten.${stopped} Inspect \`error.response.errors\` for the cause of each, and retry with \`error.response.failedItems\`.`,
       response.errors[0]?.error,
     );
     this.name = 'PineconeBatchUpsertError';

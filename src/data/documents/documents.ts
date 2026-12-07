@@ -29,6 +29,11 @@ import {
   UpdateDocumentsOptions,
   UpdateDocumentsResponse,
 } from './updateDocuments';
+import {
+  batchUpsertDocuments,
+  BatchUpsertDocumentsOptions,
+  BatchUpsertDocumentsResponse,
+} from './batchUpsertDocuments';
 
 /**
  * Read and write documents whose fields follow a schema-based index's schema.
@@ -87,6 +92,57 @@ export class Documents {
   ): Promise<UpsertDocumentsResponse> {
     const api = await this._provider.provide();
     return upsertDocuments(api, this._namespace, options);
+  }
+
+  /**
+   * Upserts documents in bounded, concurrent batches with optional durable
+   * resume and incremental updates.
+   *
+   * Supplying `jobKey` and a persistent `store` records confirmed document
+   * intervals and per-document content fingerprints after every successful
+   * request. If the process or page restarts, call again with the same `jobKey`
+   * and the same `documents` array; only unconfirmed or changed documents are
+   * sent. A single-writer lease prevents two writers from duplicating one
+   * interval. Payloads rejected with HTTP 413 are split in half and retried.
+   *
+   * Set `maxRetries` to retry a failing batch a bounded number of times. When
+   * the budget is exhausted the run stops, the response reports
+   * `stoppedAtBatch`, and later batches are returned in `failedItems` instead
+   * of consuming more quota.
+   *
+   * @param options - Documents, batch sizing, retry and failure handling, and
+   * optional `jobKey`/`store`/`lease` resume settings.
+   * @returns Batch counts, failures that can be retried, and the durable job
+   * key and confirmed intervals when resume is enabled.
+   * @throws {@link Errors.PineconeArgumentError} for invalid batching or
+   * checkpoint options.
+   * @throws {@link Errors.PineconeBatchUpsertError} when a batch fails under
+   * `onError: 'throw'`.
+   * @throws {@link Errors.PineconeLeaseUnavailableError} when another writer
+   * holds the job's lease.
+   *
+   * @example
+   * ```typescript
+   * import { Pinecone } from '@pinecone-database/pinecone';
+   * const pc = new Pinecone();
+   * const index = pc.index({ name: 'product-documents', namespace: 'products-en' });
+   *
+   * const result = await index.documents.batchUpsert({
+   *   documents: [
+   *     { _id: 'trail-shoe-42', title: 'Waterproof hiking shoe' },
+   *     { _id: 'trail-shoe-43', title: 'Trail running shoe' },
+   *   ],
+   *   batchSize: 50,
+   *   jobKey: 'catalog-import-2026-12-05',
+   * });
+   * console.log(result.upsertedCount, result.skippedCount);
+   * ```
+   */
+  async batchUpsert(
+    options: BatchUpsertDocumentsOptions,
+  ): Promise<BatchUpsertDocumentsResponse> {
+    const api = await this._provider.provide();
+    return batchUpsertDocuments(api, this._namespace, options);
   }
 
   /**

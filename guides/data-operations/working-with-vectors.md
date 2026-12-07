@@ -162,6 +162,52 @@ console.log(upsertResponse);
 // { upsertedCount: 2 }
 ```
 
+### Resumable batch upserts
+
+Use `index.batchUpsert` for large imports. It chunks records into bounded,
+concurrent requests. With a stable `jobKey` and a durable `store`, confirmed
+record intervals and per-record content fingerprints are journaled after every
+successful request. If the import is interrupted, call it again with the same
+`records` and `jobKey`; already confirmed records are skipped and changed
+records are sent again without rewriting the whole table.
+
+```typescript
+import { InMemoryCheckpointStore, Pinecone } from '@pinecone-database/pinecone';
+
+const pc = new Pinecone({ apiKey: 'YOUR_API_KEY' });
+const index = pc.index({ name: 'example-index' });
+
+// Replace this with a Redis/database-backed CheckpointStore when progress must
+// survive a process restart. InMemoryCheckpointStore resumes in-process.
+const store = new InMemoryCheckpointStore();
+
+const result = await index.batchUpsert({
+  records: [
+    { id: 'vec1', values: [0.1, 0.2, 0.3, 0.4] },
+    { id: 'vec2', values: [0.2, 0.3, 0.4, 0.5] },
+  ],
+  batchSize: 50,
+  maxRetries: 2,
+  jobKey: 'vector-import-2026-12-05',
+  store,
+});
+
+console.log(result.upsertedCount, result.skippedCount, result.stoppedAtBatch);
+```
+
+Retry with the same full `records` array and `jobKey`. The SDK skips confirmed
+intervals, invalidates a previously written record when its content changes,
+and reports how many records were skipped. Only one writer may hold the lease
+at a time (`Errors.PineconeLeaseUnavailableError`), so two workers cannot write
+the same batch twice. HTTP 413 payloads are bisected until they fit.
+
+`maxRetries` bounds retries per batch. When a batch exhausts that budget the run
+stops instead of spending quota on every later batch; `stoppedAtBatch` names the
+one-based batch number and the remaining records are returned in
+`failedItems`. The journal also reads older `lastCompletedBatch`-style
+checkpoints, and a checksum mismatch clears stale progress rather than trusting
+it.
+
 ## Query vectors
 
 ### Querying with vector values

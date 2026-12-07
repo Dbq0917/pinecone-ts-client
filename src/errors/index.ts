@@ -32,6 +32,11 @@ export {
   PineconeBatchUpsertError,
   PineconeBatchUpsertUnsentError,
 } from './batch';
+export {
+  PineconeLeaseUnavailableError,
+  PineconeCheckpointError,
+  PineconeCheckpointMismatchError,
+} from './checkpoint';
 export { extractMessage } from './utils';
 export { handleApiError } from './handling';
 
