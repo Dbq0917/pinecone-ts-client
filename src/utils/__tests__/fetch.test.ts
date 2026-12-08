@@ -190,6 +190,40 @@ describe('getFetch', () => {
       expect(customFetch).toHaveBeenCalledTimes(2);
       expect(response.status).toBe(200);
     });
+
+    test('should invoke an init factory on every attempt so streaming bodies are rebuilt', async () => {
+      const bodies: Array<object> = [];
+      const customFetch = jest
+        .fn()
+        .mockImplementationOnce((_url, init) => {
+          bodies.push(init.body);
+          return Promise.resolve({ status: 503, ok: false });
+        })
+        .mockImplementationOnce((_url, init) => {
+          bodies.push(init.body);
+          return Promise.resolve({ status: 200, ok: true });
+        });
+
+      const config = {
+        apiKey: 'some-api-key',
+        fetchApi: customFetch,
+        maxRetries: 1,
+      } as PineconeConfiguration;
+
+      const fetchFn = getFetch(config);
+      const promise = fetchFn('https://example.com', () => ({
+        method: 'POST',
+        body: new TextEncoder().encode('fresh-body'),
+      }));
+      await jest.runAllTimersAsync();
+      const response = await promise;
+
+      expect(response.status).toBe(200);
+      expect(customFetch).toHaveBeenCalledTimes(2);
+      // Each attempt received its own freshly-built body instance.
+      expect(bodies).toHaveLength(2);
+      expect(bodies[0]).not.toBe(bodies[1]);
+    });
   });
 
   describe('retry logic with default maxRetries (3)', () => {

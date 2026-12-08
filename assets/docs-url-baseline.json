@@ -111,6 +111,7 @@
     "documents/data-operations_working-with-documents.html#upsert-documents",
     "documents/data-operations_working-with-documents.html#working-with-documents",
     "documents/data-operations_working-with-vectors.html",
+    "documents/data-operations_working-with-vectors.html#client-side-validation",
     "documents/data-operations_working-with-vectors.html#delete-all-vectors-in-a-namespace",
     "documents/data-operations_working-with-vectors.html#delete-by-ids",
     "documents/data-operations_working-with-vectors.html#delete-by-metadata-filter",

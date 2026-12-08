@@ -160,10 +160,21 @@ const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * Request init for the retrying fetch, or a factory that builds a fresh init
+ * per attempt. Pass a factory when the body cannot be replayed (for example a
+ * streaming body that is consumed on first read): each retry then sends a
+ * newly-created body instead of an already-consumed one.
+ */
+export type RetryableRequestInit = RequestInit | (() => RequestInit);
+
+/**
  * Gets or wraps a fetch implementation with retry logic.
  * 1. Gets the base fetch (user-provided or global)
  * 2. Wraps it with retry logic for 5xx errors
  * 3. Returns the wrapped fetch for use throughout the SDK
+ *
+ * The returned fetch accepts either a plain `RequestInit` or a factory that
+ * returns one; see {@link RetryableRequestInit}.
  */
 export const getFetch = (
   config: Pick<PineconeConfiguration, 'fetchApi' | 'maxRetries'>,
@@ -233,7 +244,10 @@ function getBaseFetch(
 function createRetryingFetch(
   fetchFn: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
   config: RetryConfig = {},
-): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> {
+): (
+  input: RequestInfo | URL,
+  init?: RetryableRequestInit,
+) => Promise<Response> {
   const maxRetries = Math.min(config.maxRetries ?? 3, 10);
   const baseDelay = config.baseDelay ?? 200;
   const maxDelay = config.maxDelay ?? 20000;
@@ -241,7 +255,7 @@ function createRetryingFetch(
 
   return async (
     url: RequestInfo | URL,
-    init?: RequestInit,
+    init?: RetryableRequestInit,
   ): Promise<Response> => {
     let attempt = 1; // Start at 1 for human-readable attempt numbers
 
@@ -251,7 +265,12 @@ function createRetryingFetch(
     while (attempt <= totalAttempts) {
       try {
         // Execute the fetch request
-        const response = await fetchFn(url, init);
+        // A factory init is re-invoked on every attempt so non-replayable
+        // bodies (e.g. streams) are rebuilt rather than re-consumed.
+        const response = await fetchFn(
+          url,
+          typeof init === 'function' ? init() : init,
+        );
 
         // Success path: 2xx responses are returned immediately
         if (response.status >= 200 && response.status < 300) {

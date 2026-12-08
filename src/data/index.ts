@@ -313,6 +313,8 @@ export class Index<T extends RecordMetadata = RecordMetadata> {
     this._upsertCommand = new UpsertCommand<T>(
       dataOperationsProvider,
       this.target.namespace,
+      config,
+      this.additionalHeaders,
     );
     this._upsertRecordsCommand = new UpsertRecordsCommand<T>(
       dataOperationsProvider,

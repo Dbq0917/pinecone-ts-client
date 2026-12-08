@@ -162,6 +162,22 @@ console.log(upsertResponse);
 // { upsertedCount: 2 }
 ```
 
+### Client-side validation
+
+Before sending, `upsert` validates every record and throws a
+`PineconeArgumentError` naming the exact record index, record id, field, and
+component index of the first invalid value, so a single bad record cannot
+turn the whole batch into an opaque server-side `400`. Rejected values
+include `NaN`/`Infinity`/`null` vector components, all-zero vectors,
+non-finite or nested-object metadata values, string lists containing
+non-strings, metadata field names beginning with `$`, mismatched or
+non-integer `sparseValues` arrays, and duplicate `sparseValues.indices`
+(which the server silently accepts but then scores incorrectly).
+
+Large batches are serialized as a stream rather than as one in-memory
+string, so heap usage stays flat while upserting payloads of tens of
+megabytes or more.
+
 ## Query vectors
 
 ### Querying with vector values
